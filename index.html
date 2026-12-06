@@ -421,9 +421,12 @@
       els.emaValues.textContent = `EMA ${fmtNum(state.fast_ema)} / ${fmtNum(state.slow_ema)}`;
       if (state.last_signal) {
         const s = state.last_signal;
-        els.lastSignal.textContent = `${s.direction} @ ${fmtNum(s.price)}`;
+        const pnl = s.pnl_pct != null ? (s.pnl_pct >= 0 ? '+' : '') + Number(s.pnl_pct).toFixed(3) + '%' : '';
+        const ex = s.exit_reason ? ` | exit:${s.exit_reason}` : '';
+        els.lastSignal.textContent = `${s.direction} @ ${fmtNum(s.price)}${pnl ? ' ('+pnl+')' : ''}`;
         els.lastSignal.className = 'value small ' + (s.direction === 'LONG' ? 'long' : 'short');
-        els.lastSignalTime.textContent = s.time || '-';
+        const sltp = (s.sl_price!=null && s.tp_price!=null) ? `SL ${fmtNum(s.sl_price)} / TP ${fmtNum(s.tp_price)}` : '';
+        els.lastSignalTime.textContent = [s.time || '-', sltp].filter(Boolean).join(' · ') + ex;
       } else {
         els.lastSignal.textContent = 'אין עדיין';
         els.lastSignal.className = 'value small';
@@ -432,7 +435,12 @@
       els.lastCandle.textContent = state.last_closed_candle_time || '-';
       els.lastCandle2.textContent = state.last_closed_candle_time || '-';
       els.lastUpdate.textContent = fmtDateTime(state.last_update);
-      els.lastError.textContent = state.last_error || 'אין';
+      const rej = state.last_rejected;
+      if (rej && rej.reasons) {
+        els.lastError.textContent = (state.last_error ? state.last_error + ' | ' : '') + `נדחה ${rej.direction}: ${rej.reasons.join(', ')}`;
+      } else {
+        els.lastError.textContent = state.last_error || 'אין';
+      }
       if (state.live_price != null) { livePrice = state.live_price; els.livePrice.textContent = fmtNum(livePrice); }
       if (state.live_price_time) els.livePriceTime.textContent = 'עודכן: ' + fmtDateTime(state.live_price_time);
       setStatus(state.status, state.last_error);

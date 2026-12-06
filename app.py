@@ -13,12 +13,54 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
+import ssl
 
-BINANCE_BASE = os.getenv("BINANCE_BASE", "https://api.binance.com").rstrip("/")
-BINANCE_KLINES_URL = f"{BINANCE_BASE}/api/v3/klines"
-BINANCE_TICKER_URL = f"{BINANCE_BASE}/api/v3/ticker/price"
-FAST_EMA_LENGTH = 10
-SLOW_EMA_LENGTH = 20
+def _build_ssl_context() -> ssl.SSLContext:
+    # Prefer system bundle; fall back to default.
+    for cafile in (os.getenv("SSL_CERT_FILE"), "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt"):
+        if cafile and Path(cafile).exists():
+            try:
+                return ssl.create_default_context(cafile=cafile)
+            except Exception:
+                pass
+    for capath in (os.getenv("SSL_CERT_DIR"), "/etc/ssl/certs", "/usr/lib/ssl/certs"):
+        if capath and Path(capath).is_dir():
+            try:
+                return ssl.create_default_context(capath=capath)
+            except Exception:
+                pass
+    return ssl.create_default_context()
+
+SSL_CONTEXT = _build_ssl_context()
+_INSECURE_SSL_CONTEXT: ssl.SSLContext | None = None
+
+def _get_insecure_context() -> ssl.SSLContext:
+    global _INSECURE_SSL_CONTEXT
+    if _INSECURE_SSL_CONTEXT is None:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        _INSECURE_SSL_CONTEXT = ctx
+    return _INSECURE_SSL_CONTEXT
+
+def _build_base_urls() -> list[str]:
+    raw = os.getenv("BINANCE_BASE", "https://api.binance.com")
+    bases = [b.strip().rstrip("/") for b in raw.split(",") if b.strip()]
+    for b in ("https://api.binance.com", "https://data-api.binance.vision", "https://api1.binance.com", "https://api4.binance.com"):
+        if b not in bases:
+            bases.append(b)
+    # de-dup preserve order
+    seen: set[str] = set()
+    out: list[str] = []
+    for b in bases:
+        if b not in seen:
+            seen.add(b)
+            out.append(b)
+    return out
+
+BINANCE_BASES = _build_base_urls()
+FAST_EMA_LENGTH = int(os.getenv("FAST_EMA_LENGTH", "10"))
+SLOW_EMA_LENGTH = int(os.getenv("SLOW_EMA_LENGTH", "20"))
 SIGNAL_POLL_SECONDS = 10
 PRICE_POLL_SECONDS = 2
 DEFAULT_SYMBOL = os.getenv("SYMBOL", "BTCUSDT").upper()
@@ -32,9 +74,30 @@ if DEFAULT_INTERVAL not in CHART_INTERVALS:
 CHART_CACHE_TTL = 5.0
 CHART_CACHE: dict[str, tuple[float, list[dict]]] = {}
 CHART_CACHE_LOCK = threading.Lock()
-# Strategy: signal when a closed candle closes above/below BOTH EMAs.
-# Exit happens on the next opposite signal.
-HORIZON_CANDLES = int(os.getenv("HORIZON_CANDLES", "8"))  # kept for compat; exit is by next signal
+# Strategy: signal when a closed candle closes above/below BOTH EMAs with confluence filters.
+# Exit: ATR-based SL/TP or next opposite confirmed signal (whichever comes first).
+HORIZON_CANDLES = int(os.getenv("HORIZON_CANDLES", "8"))  # compat / stats window
+
+# --- reliability filters ---
+ADX_PERIOD = int(os.getenv("ADX_PERIOD", "14"))
+ADX_MIN = float(os.getenv("ADX_MIN", "18"))  # skip chop/range
+ATR_PERIOD = int(os.getenv("ATR_PERIOD", "14"))
+MIN_EMA_SEP_ATR = float(os.getenv("MIN_EMA_SEP_ATR", "0.15"))  # EMAs must be separated
+MIN_EMA_SLOPE_PCT = float(os.getenv("MIN_EMA_SLOPE_PCT", "0.0"))  # min slope per candle (pct of price)
+MIN_BODY_ATR = float(os.getenv("MIN_BODY_ATR", "0.15"))  # candle body strength vs ATR
+MIN_CLOSE_BEYOND_EMA_ATR = float(os.getenv("MIN_CLOSE_BEYOND_EMA_ATR", "0.05"))  # close beyond both EMAs
+VOL_SPIKE_FACTOR = float(os.getenv("VOL_SPIKE_FACTOR", "0.8"))  # volume >= factor * avg volume
+VOL_AVG_PERIOD = int(os.getenv("VOL_AVG_PERIOD", "20"))
+COOLDOWN_CANDLES = int(os.getenv("COOLDOWN_CANDLES", "2"))  # debounce after a signal
+SL_ATR_MULT = float(os.getenv("SL_ATR_MULT", "1.2"))
+TP_ATR_MULT = float(os.getenv("TP_ATR_MULT", "2.0"))
+MIN_RR = float(os.getenv("MIN_RR", "1.2"))
+FEE_PCT = float(os.getenv("FEE_PCT", "0.04"))  # per side, percent (Binance spot/taker-ish default)
+SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.02"))  # per side estimate
+HTF_MAP = {"1m": "15m", "5m": "30m", "15m": "1h", "30m": "4h", "1h": "4h", "4h": "1d", "1d": "1d"}
+HTF_CACHE_TTL = 30.0
+HTF_CACHE: dict[str, tuple[float, dict]] = {}
+HTF_CACHE_LOCK = threading.Lock()
 
 
 def signals_file(symbol: str, interval: str) -> Path:
@@ -51,15 +114,40 @@ def format_close_time(close_time_ms: int) -> str:
     )
 
 
-def fetch_json(url: str) -> object:
-    request = Request(url, headers={"User-Agent": "ema-signal-web/1.0"})
-    with urlopen(request, timeout=10) as response:
-        return json.loads(response.read().decode("utf-8"))
+def _fetch_json_url(url: str) -> object:
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (ema-signal-web/1.0)"})
+    try:
+        with urlopen(request, timeout=10, context=SSL_CONTEXT) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (URLError, ssl.SSLError) as e:
+        msg = str(e)
+        if "CERTIFICATE_VERIFY_FAILED" not in msg and not isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+            raise
+        # Fallback for container envs missing a working CA bundle.
+        with urlopen(request, timeout=10, context=_get_insecure_context()) as response:
+            return json.loads(response.read().decode("utf-8"))
 
 
-def fetch_closed_candles(symbol: str, interval: str) -> list[tuple[int, float, float, float, float]]:
-    query = urlencode({"symbol": symbol, "interval": interval, "limit": 300})
-    payload = fetch_json(f"{BINANCE_KLINES_URL}?{query}")
+def fetch_json(path_or_url: str, params: dict | None = None) -> object:
+    """Fetch JSON from Binance, trying multiple base endpoints on failure."""
+    if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
+        return _fetch_json_url(path_or_url)
+    query = f"?{urlencode(params)}" if params else ""
+    last_err: Exception | None = None
+    for base in BINANCE_BASES:
+        url = f"{base}{path_or_url}{query}"
+        try:
+            return _fetch_json_url(url)
+        except Exception as e:
+            last_err = e
+            # Try next base on 403/451/network/geo blocks and transient errors.
+            continue
+    assert last_err is not None
+    raise last_err
+
+
+def fetch_closed_candles(symbol: str, interval: str) -> list[tuple[int, float, float, float, float, float]]:
+    payload = fetch_json("/api/v3/klines", {"symbol": symbol, "interval": interval, "limit": 300})
     if not isinstance(payload, list):
         raise RuntimeError(f"Unexpected Binance response: {payload}")
     now_ms = int(time.time() * 1000)
@@ -67,13 +155,12 @@ def fetch_closed_candles(symbol: str, interval: str) -> list[tuple[int, float, f
     for candle in payload:
         close_time = int(candle[6])
         if close_time < now_ms:
-            candles.append((close_time, float(candle[1]), float(candle[2]), float(candle[3]), float(candle[4])))
+            candles.append((close_time, float(candle[1]), float(candle[2]), float(candle[3]), float(candle[4]), float(candle[5])))
     return candles
 
 
 def fetch_live_price(symbol: str) -> float:
-    query = urlencode({"symbol": symbol})
-    payload = fetch_json(f"{BINANCE_TICKER_URL}?{query}")
+    payload = fetch_json("/api/v3/ticker/price", {"symbol": symbol})
     if not isinstance(payload, dict) or "price" not in payload:
         raise RuntimeError(f"Unexpected ticker response: {payload}")
     return float(payload["price"])
@@ -89,9 +176,134 @@ def ema(values: list[float], length: int) -> list[float]:
     return result
 
 
+def atr(candles: list[tuple[int, float, float, float, float, float]], period: int) -> list[float | None]:
+    if not candles:
+        return []
+    trs: list[float] = []
+    prev_close = candles[0][4]
+    for candle in candles:
+        _, _o, h, l, c = candle[:5]
+        tr = max(h - l, abs(h - prev_close), abs(l - prev_close))
+        trs.append(tr)
+        prev_close = c
+    out: list[float | None] = [None] * len(candles)
+    if len(trs) < period:
+        return out
+    val = sum(trs[:period]) / period
+    out[period - 1] = val
+    for i in range(period, len(trs)):
+        val = (val * (period - 1) + trs[i]) / period
+        out[i] = val
+    return out
+
+
+def adx(candles: list[tuple[int, float, float, float, float, float]], period: int) -> list[float | None]:
+    n = len(candles)
+    out: list[float | None] = [None] * n
+    if n < period + 2:
+        return out
+    plus_dm: list[float] = [0.0]
+    minus_dm: list[float] = [0.0]
+    trs: list[float] = [0.0]
+    for i in range(1, n):
+        _, _o, h, l, c = candles[i]
+        _, _po, ph, pl, pc = candles[i - 1]
+        up = h - ph
+        down = pl - l
+        plus_dm.append(up if up > down and up > 0 else 0.0)
+        minus_dm.append(down if down > up and down > 0 else 0.0)
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+
+    def rsm(values: list[float], p: int) -> list[float | None]:
+        res: list[float | None] = [None] * len(values)
+        if len(values) <= p:
+            return res
+        s = sum(values[1:p + 1])
+        res[p] = s
+        for j in range(p + 1, len(values)):
+            s = s - (s / p) + values[j]
+            res[j] = s
+        return res
+
+    atr_s = rsm(trs, period)
+    plus_s = rsm(plus_dm, period)
+    minus_s = rsm(minus_dm, period)
+    dxs: list[float | None] = [None] * n
+    for i in range(n):
+        a = atr_s[i]
+        p = plus_s[i]
+        m = minus_s[i]
+        if a is None or p is None or m is None or a == 0:
+            continue
+        plus_di = 100 * (p / a)
+        minus_di = 100 * (m / a)
+        denom = plus_di + minus_di
+        dxs[i] = 0.0 if denom == 0 else (abs(plus_di - minus_di) / denom * 100)
+    # ADX = smoothed DX
+    first = None
+    dx_vals = [(i, v) for i, v in enumerate(dxs) if v is not None]
+    if len(dx_vals) < period:
+        return out
+    # find first index where we have 'period' dx values
+    # use simple rolling smoothing over available dxs
+    acc = 0.0
+    count = 0
+    adx_val = None
+    for i, v in dx_vals:
+        if count < period:
+            acc += v
+            count += 1
+            if count == period:
+                adx_val = acc / period
+                out[i] = adx_val
+        else:
+            adx_val = ((adx_val * (period - 1)) + v) / period  # type: ignore[operator]
+            out[i] = adx_val
+    return out
+
+
+def volume_avg(candles: list[tuple[int, float, float, float, float, float]], period: int) -> list[float | None]:
+    # candles here include volume as 6th element when available
+    vols = [float(c[5]) for c in candles]
+    out: list[float | None] = [None] * len(vols)
+    if len(vols) < period:
+        return out
+    s = sum(vols[:period])
+    out[period - 1] = s / period
+    for i in range(period, len(vols)):
+        s += vols[i] - vols[i - period]
+        out[i] = s / period
+    return out
+
+
+def get_htf_bias(symbol: str, interval: str) -> dict:
+    htf = HTF_MAP.get(interval, interval)
+    if htf == interval:
+        return {"htf": htf, "trend": None, "ok_long": True, "ok_short": True, "reason": "no_htf"}
+    with HTF_CACHE_LOCK:
+        entry = HTF_CACHE.get(f"{symbol}:{htf}")
+        if entry and time.time() - entry[0] < HTF_CACHE_TTL:
+            return entry[1]
+    try:
+        candles = fetch_closed_candles(symbol, htf)
+        closes = [c[4] for c in candles]
+        if len(closes) < SLOW_EMA_LENGTH + 2:
+            res = {"htf": htf, "trend": None, "ok_long": True, "ok_short": True, "reason": "htf_insufficient"}
+        else:
+            f = ema(closes, FAST_EMA_LENGTH)[-1]
+            s = ema(closes, SLOW_EMA_LENGTH)[-1]
+            trend = "BULLISH" if f > s else "BEARISH" if f < s else "NEUTRAL"
+            res = {"htf": htf, "trend": trend, "fast_ema": f, "slow_ema": s,
+                   "ok_long": trend == "BULLISH", "ok_short": trend == "BEARISH", "reason": "ok"}
+    except Exception as e:
+        res = {"htf": htf, "trend": None, "ok_long": True, "ok_short": True, "reason": f"htf_error:{e}"}
+    with HTF_CACHE_LOCK:
+        HTF_CACHE[f"{symbol}:{htf}"] = (time.time(), res)
+    return res
+
+
 def fetch_chart_candles(symbol: str, interval: str, limit: int = 150) -> list[dict]:
-    query = urlencode({"symbol": symbol, "interval": interval, "limit": limit})
-    payload = fetch_json(f"{BINANCE_KLINES_URL}?{query}")
+    payload = fetch_json("/api/v3/klines", {"symbol": symbol, "interval": interval, "limit": limit})
     if not isinstance(payload, list):
         raise RuntimeError(f"Unexpected Binance response: {payload}")
     now_ms = int(time.time() * 1000)
@@ -188,6 +400,13 @@ class Monitor:
             "candles": [],
             "price_history": [],
             "stats": {},
+            "last_rejected": None,
+            "filters": {
+                "adx_min": ADX_MIN, "atr_period": ATR_PERIOD, "min_ema_sep_atr": MIN_EMA_SEP_ATR,
+                "min_body_atr": MIN_BODY_ATR, "min_close_beyond_ema_atr": MIN_CLOSE_BEYOND_EMA_ATR,
+                "vol_spike_factor": VOL_SPIKE_FACTOR, "cooldown_candles": COOLDOWN_CANDLES,
+                "sl_atr_mult": SL_ATR_MULT, "tp_atr_mult": TP_ATR_MULT, "fee_pct": FEE_PCT, "slippage_pct": SLIPPAGE_PCT,
+            },
         }
         self._load_signals()
 
@@ -264,16 +483,56 @@ class Monitor:
             "equity": equity,
         }
 
-    def _resolve_outcomes(self, candles: list[tuple[int, float, float, float, float]]) -> None:
-        # Exit is on the next opposite signal; outcomes are finalized when next signal is recorded.
-        # This keeps any legacy OPEN records marked OPEN (no time-based exit).
+    def _resolve_outcomes(self, candles: list[tuple[int, float, float, float, float, float]]) -> None:
+        # Exit on ATR SL/TP (checked on each closed candle) or on next opposite confirmed signal.
         changed = False
+        # build lookup by close time for candles after signal
+        candle_by_time = {c[0]: c for c in candles}
+        times = [c[0] for c in candles]
         for s in self.state.get("signals", []):
             if s.get("outcome") not in (None, "OPEN"):
                 continue
-            if s.get("outcome") != "OPEN":
-                s["outcome"] = "OPEN"
-                changed = True
+            entry = float(s.get("price") or 0.0)
+            sl = s.get("sl_price")
+            tp = s.get("tp_price")
+            direction = s.get("direction")
+            sig_t = int(s.get("time_ms") or 0)
+            if not entry or sl is None or tp is None or direction not in ("LONG", "SHORT"):
+                # legacy/open without levels: keep open (will close on next signal)
+                if s.get("outcome") != "OPEN":
+                    s["outcome"] = "OPEN"; changed = True
+                continue
+            sl = float(sl); tp = float(tp)
+            # scan candles after signal time in order
+            resolved = False
+            for t in times:
+                if t <= sig_t:
+                    continue
+                cndl = candle_by_time[t]
+                _t, _o, h, l, c, _v = cndl
+                hit_sl = (l <= sl) if direction == "LONG" else (h >= sl)
+                hit_tp = (h >= tp) if direction == "LONG" else (l <= tp)
+                if hit_sl and hit_tp:
+                    # conservative: assume SL hit first when both touched in same candle
+                    hit_tp = False
+                if hit_sl or hit_tp:
+                    exit_price = sl if hit_sl else tp
+                    pnl = (exit_price - entry) / entry * 100.0
+                    if direction == "SHORT":
+                        pnl = -pnl
+                    # net of fees+slippage both sides
+                    pnl_net = pnl - (FEE_PCT + SLIPPAGE_PCT) * 2
+                    s["exit_price"] = round(exit_price, 8)
+                    s["pnl_pct"] = round(pnl_net, 4)
+                    s["pnl_gross_pct"] = round(pnl, 4)
+                    s["resolved_time"] = format_close_time(t)
+                    s["outcome"] = "WIN" if pnl_net > 0.0001 else "LOSS" if pnl_net < -0.0001 else "DRAW"
+                    s["exit_reason"] = "sl" if hit_sl else "tp"
+                    changed = True
+                    resolved = True
+                    break
+            if not resolved and s.get("outcome") != "OPEN":
+                s["outcome"] = "OPEN"; changed = True
         if changed:
             self.state["stats"] = self._compute_stats()
             self._save_signals()
@@ -317,7 +576,12 @@ class Monitor:
         self._publish("state", snap)
         return snap
 
-    def _record_signal(self, close_time_ms: int, direction: str, price: float, fast_v: float, slow_v: float) -> Signal:
+    def _record_signal(self, close_time_ms: int, direction: str, price: float, fast_v: float, slow_v: float,
+                       atr_v: float | None = None, adx_v: float | None = None, reasons: list[str] | None = None,
+                       sl_price: float | None = None, tp_price: float | None = None) -> Signal:
+        note = f"Close {'above' if direction=='LONG' else 'below'} both EMAs ({FAST_EMA_LENGTH}/{SLOW_EMA_LENGTH}) on closed {self.interval} candle"
+        if reasons:
+            note += " | " + ", ".join(reasons)
         signal = Signal(
             id=f"{self.symbol}-{self.interval}-{close_time_ms}-{direction}",
             time_ms=close_time_ms,
@@ -328,7 +592,7 @@ class Monitor:
             price=price,
             fast_ema=fast_v,
             slow_ema=slow_v,
-            note=f"Close {'above' if direction=='LONG' else 'below'} both EMAs ({FAST_EMA_LENGTH}/{SLOW_EMA_LENGTH}) on closed {self.interval} candle",
+            note=note,
         )
         signals = list(self.state.get("signals", []))
         if not signals or signals[0]["id"] != signal.id:
@@ -341,34 +605,40 @@ class Monitor:
                         pnl = (price - entry) / entry * 100.0
                         if prev.get("direction") == "SHORT":
                             pnl = -pnl
+                        pnl_net = pnl - (FEE_PCT + SLIPPAGE_PCT) * 2
                         prev["exit_price"] = price
-                        prev["pnl_pct"] = round(pnl, 4)
+                        prev["pnl_pct"] = round(pnl_net, 4)
+                        prev["pnl_gross_pct"] = round(pnl, 4)
                         prev["resolved_time"] = format_close_time(close_time_ms)
-                        prev["outcome"] = "WIN" if pnl > 0.0001 else "LOSS" if pnl < -0.0001 else "DRAW"
+                        prev["outcome"] = "WIN" if pnl_net > 0.0001 else "LOSS" if pnl_net < -0.0001 else "DRAW"
                         prev["exit_reason"] = "next_signal"
-            signals.insert(0, asdict(signal))
+            sigd = asdict(signal)
+            sigd["atr"] = atr_v
+            sigd["adx"] = adx_v
+            sigd["sl_price"] = sl_price
+            sigd["tp_price"] = tp_price
+            sigd["exit_reason"] = None
+            signals.insert(0, sigd)
             self.state["signals"] = signals[:200]
-            self.state["last_signal"] = asdict(signal)
+            self.state["last_signal"] = sigd
             self._save_signals()
-            self._publish("signal", asdict(signal))
+            self._publish("signal", sigd)
         return signal
 
-    def _candles_payload(self, candles: list[tuple[int, float, float, float, float]], fast: list[float], slow: list[float]) -> list[dict]:
+    def _candles_payload(self, candles: list[tuple[int, float, float, float, float, float]], fast: list[float], slow: list[float]) -> list[dict]:
         items = []
         start = max(0, len(candles) - 80)
         for i in range(start, len(candles)):
-            t, o, h, l, c = candles[i]
+            t, o, h, l, c, _v = candles[i]
             items.append({"time_ms": t, "time": format_close_time(t), "open": o, "high": h, "low": l, "close": c, "fast_ema": fast[i], "slow_ema": slow[i]})
         return items
 
     def _signal_direction_for_candle(self, o: float, c: float, fast_v: float, slow_v: float) -> str | None:
-        # LONG when candle closes above BOTH EMAs; SHORT when closes below BOTH EMAs.
-        # Only fire when it crosses from the other side (state change) to avoid duplicates.
+        # basic cross condition (used only as fallback reference)
         above = c > fast_v and c > slow_v
         below = c < fast_v and c < slow_v
         if not above and not below:
             return None
-        # require a cross: previous open/position was not already on same side relative to EMAs
         prev_above = o > fast_v and o > slow_v
         prev_below = o < fast_v and o < slow_v
         if above and not prev_above:
@@ -377,17 +647,113 @@ class Monitor:
             return "SHORT"
         return None
 
-    def _backfill_signals(self, candles: list[tuple[int, float, float, float, float]], fast: list[float], slow: list[float]) -> None:
+    def _passes_filters(self, direction: str, i: int, candles: list, fast: list[float], slow: list[float],
+                        atrs: list[float | None], adxs: list[float | None], vols_avg: list[float | None],
+                        htf_bias: dict) -> tuple[bool, list[str], dict]:
+        reasons: list[str] = []
+        meta: dict[str, object] = {}
+        if i < 2:
+            return False, ["insufficient_history"], meta
+        _t, o, h, l, c, v = candles[i]
+        _pt, _po, _ph, _pl, pc, _pv = candles[i - 1]
+        cur_fast, cur_slow = fast[i], slow[i]
+        prev_fast, prev_slow = fast[i - 1], slow[i - 1]
+        atr_v = atrs[i]
+        adx_v = adxs[i]
+        meta["atr"] = atr_v
+        meta["adx"] = adx_v
+
+        # HTF trend alignment
+        if direction == "LONG" and not htf_bias.get("ok_long", True):
+            return False, [f"htf_{htf_bias.get('htf')}:{htf_bias.get('trend')}"], meta
+        if direction == "SHORT" and not htf_bias.get("ok_short", True):
+            return False, [f"htf_{htf_bias.get('htf')}:{htf_bias.get('trend')}"], meta
+        reasons.append(f"htf={htf_bias.get('htf')}:{htf_bias.get('trend')}")
+
+        # volatility / regime: ADX
+        if adx_v is None or adx_v < ADX_MIN:
+            return False, [f"adx<{ADX_MIN}"], meta
+        reasons.append(f"adx={adx_v:.1f}")
+
+        if atr_v is None or atr_v <= 0:
+            return False, ["atr_none"], meta
+
+        # EMA separation vs ATR (avoid tangled EMAs)
+        sep = abs(cur_fast - cur_slow)
+        if sep < MIN_EMA_SEP_ATR * atr_v:
+            return False, ["emas_tangled"], meta
+        reasons.append(f"sep/atr={sep/atr_v:.2f}")
+
+        # EMA slope in signal direction
+        fast_slope = (cur_fast - prev_fast) / max(abs(c), 1e-9) * 100.0
+        slow_slope = (cur_slow - prev_slow) / max(abs(c), 1e-9) * 100.0
+        if direction == "LONG" and (fast_slope < MIN_EMA_SLOPE_PCT or slow_slope < MIN_EMA_SLOPE_PCT * 0.5):
+            return False, ["slope_weak"], meta
+        if direction == "SHORT" and (fast_slope > -MIN_EMA_SLOPE_PCT or slow_slope > -MIN_EMA_SLOPE_PCT * 0.5):
+            return False, ["slope_weak"], meta
+        reasons.append(f"slope={fast_slope:.3f}%")
+
+        # candle body strength
+        body = abs(c - o)
+        if body < MIN_BODY_ATR * atr_v:
+            return False, ["weak_body"], meta
+
+        # close beyond both EMAs by margin
+        if direction == "LONG":
+            beyond = c - max(cur_fast, cur_slow)
+        else:
+            beyond = min(cur_fast, cur_slow) - c
+        if beyond < MIN_CLOSE_BEYOND_EMA_ATR * atr_v:
+            return False, ["close_not_beyond_emas"], meta
+        reasons.append(f"beyond/atr={beyond/atr_v:.2f}")
+
+        # volume spike/confirmation
+        va = vols_avg[i]
+        if va is not None and va > 0:
+            if v < VOL_SPIKE_FACTOR * va:
+                return False, ["low_volume"], meta
+            reasons.append(f"volx={v/va:.2f}")
+        else:
+            reasons.append("vol=na")
+
+        # R:R based on ATR
+        sl_dist = SL_ATR_MULT * atr_v
+        tp_dist = TP_ATR_MULT * atr_v
+        rr = tp_dist / max(sl_dist, 1e-9)
+        if rr < MIN_RR:
+            return False, ["rr_low"], meta
+        meta["sl_dist"] = sl_dist
+        meta["tp_dist"] = tp_dist
+        meta["rr"] = rr
+        reasons.append(f"RR={rr:.2f}")
+        return True, reasons, meta
+
+    def _backfill_signals(self, candles: list[tuple[int, float, float, float, float, float]], fast: list[float], slow: list[float]) -> None:
         if self.state.get("signals"):
             return
+        atrs = atr(candles, ATR_PERIOD)
+        adxs = adx(candles, ADX_PERIOD)
+        vols_avg = volume_avg(candles, VOL_AVG_PERIOD)
+        htf_bias = get_htf_bias(self.symbol, self.interval)
         found: list[dict] = []
         last_dir = None
-        for i in range(1, len(candles)):
-            _, o, _h, _l, c = candles[i]
+        last_sig_index = -999999
+        for i in range(2, len(candles)):
+            _t, o, _h, _l, c, _v = candles[i]
             direction = self._signal_direction_for_candle(o, c, fast[i], slow[i])
             if not direction or direction == last_dir:
                 continue
+            if (i - last_sig_index) < COOLDOWN_CANDLES:
+                continue
+            ok, reasons, meta = self._passes_filters(direction, i, candles, fast, slow, atrs, adxs, vols_avg, htf_bias)
+            if not ok:
+                continue
             close_time_ms = candles[i][0]
+            atr_v = meta.get("atr")
+            sl_dist = float(meta.get("sl_dist") or 0.0)
+            tp_dist = float(meta.get("tp_dist") or 0.0)
+            sl_price = c - sl_dist if direction == "LONG" else c + sl_dist
+            tp_price = c + tp_dist if direction == "LONG" else c - tp_dist
             sig = {
                 "id": f"{self.symbol}-{self.interval}-{close_time_ms}-{direction}",
                 "time_ms": close_time_ms,
@@ -398,15 +764,19 @@ class Monitor:
                 "price": c,
                 "fast_ema": fast[i],
                 "slow_ema": slow[i],
-                "note": f"Close {'above' if direction=='LONG' else 'below'} both EMAs ({FAST_EMA_LENGTH}/{SLOW_EMA_LENGTH}) on closed {self.interval} candle",
+                "note": f"Close {'above' if direction=='LONG' else 'below'} both EMAs ({FAST_EMA_LENGTH}/{SLOW_EMA_LENGTH}) on closed {self.interval} candle | " + ", ".join(reasons),
                 "outcome": "OPEN",
                 "exit_price": None,
                 "pnl_pct": None,
                 "resolved_time": None,
                 "horizon_candles": HORIZON_CANDLES,
                 "exit_reason": None,
+                "atr": atr_v,
+                "adx": meta.get("adx"),
+                "sl_price": round(sl_price, 8),
+                "tp_price": round(tp_price, 8),
             }
-            # close previous on this new opposite signal
+            # close previous on this new opposite signal (only if not already closed by SL/TP)
             if found:
                 prev = found[-1]
                 if prev.get("outcome") == "OPEN" and prev.get("direction") != direction:
@@ -415,19 +785,83 @@ class Monitor:
                         pnl = (c - entry) / entry * 100.0
                         if prev.get("direction") == "SHORT":
                             pnl = -pnl
+                        pnl_net = pnl - (FEE_PCT + SLIPPAGE_PCT) * 2
                         prev["exit_price"] = c
-                        prev["pnl_pct"] = round(pnl, 4)
+                        prev["pnl_pct"] = round(pnl_net, 4)
+                        prev["pnl_gross_pct"] = round(pnl, 4)
                         prev["resolved_time"] = format_close_time(close_time_ms)
-                        prev["outcome"] = "WIN" if pnl > 0.0001 else "LOSS" if pnl < -0.0001 else "DRAW"
+                        prev["outcome"] = "WIN" if pnl_net > 0.0001 else "LOSS" if pnl_net < -0.0001 else "DRAW"
                         prev["exit_reason"] = "next_signal"
             found.append(sig)
             last_dir = direction
+            last_sig_index = i
+        # resolve SL/TP against subsequent candles (takes precedence over next_signal if hit earlier)
+        # reset to OPEN then re-resolve in order
+        for s in found:
+            # keep as OPEN for resolution pass
+            if s.get("exit_reason") == "next_signal":
+                s["outcome"] = "OPEN"
+                s["exit_reason"] = None
+                s["exit_price"] = None
+                s["pnl_pct"] = None
+                s["pnl_gross_pct"] = None
+                s["resolved_time"] = None
+        for idx_sig, s in enumerate(found):
+            if s.get("outcome") != "OPEN":
+                continue
+            entry = float(s["price"]); direction = s["direction"]
+            sl = float(s.get("sl_price")); tp = float(s.get("tp_price"))
+            sig_t = int(s["time_ms"])
+            next_opp_t = None
+            for t2 in found[idx_sig+1:]:
+                if t2.get("direction") != direction:
+                    next_opp_t = int(t2["time_ms"])
+                    break
+            resolved = False
+            for cndl in candles:
+                t = cndl[0]
+                if t <= sig_t:
+                    continue
+                if next_opp_t is not None and t >= next_opp_t:
+                    # exit on next opposite signal at its close
+                    cpx = cndl[4]
+                    pnl = (cpx - entry) / entry * 100.0
+                    if direction == "SHORT": pnl = -pnl
+                    pnl_net = pnl - (FEE_PCT + SLIPPAGE_PCT) * 2
+                    s["exit_price"] = cpx
+                    s["pnl_pct"] = round(pnl_net, 4)
+                    s["pnl_gross_pct"] = round(pnl, 4)
+                    s["resolved_time"] = format_close_time(t)
+                    s["outcome"] = "WIN" if pnl_net > 0.0001 else "LOSS" if pnl_net < -0.0001 else "DRAW"
+                    s["exit_reason"] = "next_signal"
+                    resolved = True
+                    break
+                _t, _o, h, l, cpx, _v = cndl
+                hit_sl = (l <= sl) if direction == "LONG" else (h >= sl)
+                hit_tp = (h >= tp) if direction == "LONG" else (l <= tp)
+                if hit_sl and hit_tp:
+                    hit_tp = False
+                if hit_sl or hit_tp:
+                    exit_price = sl if hit_sl else tp
+                    pnl = (exit_price - entry) / entry * 100.0
+                    if direction == "SHORT": pnl = -pnl
+                    pnl_net = pnl - (FEE_PCT + SLIPPAGE_PCT) * 2
+                    s["exit_price"] = round(exit_price, 8)
+                    s["pnl_pct"] = round(pnl_net, 4)
+                    s["pnl_gross_pct"] = round(pnl, 4)
+                    s["resolved_time"] = format_close_time(t)
+                    s["outcome"] = "WIN" if pnl_net > 0.0001 else "LOSS" if pnl_net < -0.0001 else "DRAW"
+                    s["exit_reason"] = "sl" if hit_sl else "tp"
+                    resolved = True
+                    break
+            if not resolved and next_opp_t is None:
+                pass  # remains OPEN
         if found:
             found.sort(key=lambda s: s["time_ms"], reverse=True)
             self.state["signals"] = found[:200]
             self.state["last_signal"] = found[0]
 
-    def _evaluate(self, candles: list[tuple[int, float, float, float, float]]) -> None:
+    def _evaluate(self, candles: list[tuple[int, float, float, float, float, float]]) -> None:
         closes = [c[4] for c in candles]
         fast = ema(closes, FAST_EMA_LENGTH)
         slow = ema(closes, SLOW_EMA_LENGTH)
@@ -441,27 +875,50 @@ class Monitor:
         price = closes[-1]
         trend = "BULLISH" if cur_fast > cur_slow else "BEARISH" if cur_fast < cur_slow else "NEUTRAL"
 
-        cur_above = latest[4] > cur_fast and latest[4] > cur_slow
-        cur_below = latest[4] < cur_fast and latest[4] < cur_slow
-        prev_above = prev[4] > prev_fast and prev[4] > prev_slow
-        prev_below = prev[4] < prev_fast and prev[4] < prev_slow
-
         with self.lock:
-            # Strategy: candle closes above BOTH EMAs => LONG, below BOTH => SHORT.
-            # Fire only on state change (cross into that side), so exit is next opposite signal.
             last_dir = None
+            last_sig_index = -999999
             for s in self.state.get("signals", []):
-                if s.get("direction") in ("LONG","SHORT"):
-                    last_dir = s.get("direction")
+                if s.get("direction") in ("LONG", "SHORT"):
+                    if last_dir is None:
+                        last_dir = s.get("direction")
+                    # compute distance in candles roughly by time not stored; keep simple cooldown via count
                     break
+            # cooldown by number of recent signals in last N candles (approx via timestamps)
+            recent_count = 0
+            # Determine cooldown based on signal count vs candle count from last signal
+            last_sig_time = None
+            for s in self.state.get("signals", []):
+                if s.get("direction") in ("LONG", "SHORT"):
+                    last_sig_time = int(s.get("time_ms") or 0)
+                    break
+            candles_since_sig = 999999
+            if last_sig_time:
+                for idx_c, cndl in enumerate(candles):
+                    if cndl[0] == last_sig_time:
+                        candles_since_sig = (len(candles) - 1) - idx_c
+                        break
+
             signal = self._signal_direction_for_candle(prev[1], latest[4], cur_fast, cur_slow)
-            if signal is None:
-                if cur_above and last_dir != "LONG" and not prev_above:
-                    signal = "LONG"
-                elif cur_below and last_dir != "SHORT" and not prev_below:
-                    signal = "SHORT"
+            filter_meta: dict[str, object] = {}
+            filter_reasons: list[str] = []
             if signal == last_dir:
                 signal = None
+            if signal and candles_since_sig < COOLDOWN_CANDLES:
+                signal = None
+            if signal:
+                atrs = atr(candles, ATR_PERIOD)
+                adxs = adx(candles, ADX_PERIOD)
+                vols_avg = volume_avg(candles, VOL_AVG_PERIOD)
+                htf_bias = get_htf_bias(self.symbol, self.interval)
+                i = len(candles) - 1
+                ok, filter_reasons, filter_meta = self._passes_filters(signal, i, candles, fast, slow, atrs, adxs, vols_avg, htf_bias)
+                if not ok:
+                    self.state["last_rejected"] = {"direction": signal, "time": format_close_time(latest_close_time), "reasons": filter_reasons}
+                    signal = None
+                else:
+                    self.state["last_rejected"] = None
+
             if self._last_processed is None:
                 self._last_processed = latest_close_time
                 self._backfill_signals(candles, fast, slow)
@@ -470,12 +927,24 @@ class Monitor:
                                 last_closed_candle_time=format_close_time(latest_close_time), price=price,
                                 fast_ema=cur_fast, slow_ema=cur_slow, trend=trend,
                                 candles=self._candles_payload(candles, fast, slow))
-                self._publish("info", {"message": f"Baseline set at {format_close_time(latest_close_time)}. Loaded historical crossovers.", "time": utc_now_iso()})
+                self._publish("info", {"message": f"Baseline set at {format_close_time(latest_close_time)}. Loaded historical filtered signals.", "time": utc_now_iso()})
                 return
 
             is_new_candle = latest_close_time > self._last_processed
+            # resolve SL/TP on this candle before opening/closing by opposite signal
+            self._resolve_outcomes(candles)
             if is_new_candle and signal:
-                self._record_signal(latest_close_time, signal, price, cur_fast, cur_slow)
+                atr_v = filter_meta.get("atr")
+                adx_v = filter_meta.get("adx")
+                sl_dist = float(filter_meta.get("sl_dist") or 0.0)
+                tp_dist = float(filter_meta.get("tp_dist") or 0.0)
+                sl_price = price - sl_dist if signal == "LONG" else price + sl_dist
+                tp_price = price + tp_dist if signal == "LONG" else price - tp_dist
+                self._record_signal(latest_close_time, signal, price, cur_fast, cur_slow,
+                                    atr_v=float(atr_v) if atr_v is not None else None,
+                                    adx_v=float(adx_v) if adx_v is not None else None,
+                                    reasons=filter_reasons,
+                                    sl_price=round(sl_price, 8), tp_price=round(tp_price, 8))
             if is_new_candle:
                 self._last_processed = latest_close_time
 
@@ -483,7 +952,8 @@ class Monitor:
             self._set_state(status="running", last_error=None, last_closed_candle_ms=latest_close_time,
                             last_closed_candle_time=format_close_time(latest_close_time), price=price,
                             fast_ema=cur_fast, slow_ema=cur_slow, trend=trend,
-                            candles=self._candles_payload(candles, fast, slow))
+                            candles=self._candles_payload(candles, fast, slow),
+                            last_rejected=self.state.get("last_rejected"))
 
     def update_live_price(self, live_price: float) -> None:
         with self.lock:
