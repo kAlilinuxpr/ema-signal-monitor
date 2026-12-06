@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EMA Signal Monitor</title>
+  <style>
+    :root {
+      --bg:#070b14; --bg2:#0d1424; --panel:#121a2b; --panel2:#182238; --panel3:#0f1726;
+      --text:#ecf2ff; --muted:#8ea2c7; --muted2:#6f83aa;
+      --green:#2de39a; --red:#ff6f86; --accent:#6dc6ff; --amber:#ffbf69; --border:#22314f;
+      --shadow:0 10px 40px rgba(0,0,0,.35);
+    }
+    * { box-sizing:border-box; }
+    html,body { margin:0; padding:0; }
+    body {
+      font-family: "Segoe UI", "Rubik", "Helvetica Neue", Arial, sans-serif;
+      color:var(--text);
+      background:
+        radial-gradient(900px 420px at 15% -5%, rgba(64,140,255,.18), transparent 60%),
+        radial-gradient(700px 380px at 90% 0%, rgba(45,227,154,.10), transparent 60%),
+        linear-gradient(180deg, #0a1120 0%, var(--bg) 100%);
+      min-height:100vh;
+    }
+    .wrap { max-width:1360px; margin:0 auto; padding:28px 18px 44px; }
+    .topbar { display:flex; justify-content:space-between; align-items:flex-start; gap:20px; flex-wrap:wrap; margin-bottom:22px; }
+    .brand { display:flex; gap:14px; align-items:flex-start; }
+    .logo {
+      width:48px; height:48px; border-radius:14px; display:grid; place-items:center;
+      background:linear-gradient(135deg, rgba(109,198,255,.28), rgba(45,227,154,.18));
+      border:1px solid rgba(109,198,255,.35); box-shadow:0 0 0 6px rgba(109,198,255,.06);
+      font-weight:800; color:#dff3ff; font-size:16px; letter-spacing:.5px;
+    }
+    h1 { margin:0; font-size:30px; letter-spacing:.2px; }
+    .sub { color:var(--muted); margin-top:6px; font-size:14px; line-height:1.7; }
+    .sub strong { color:#d7e6ff; font-weight:600; }
+    .head-right { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .pill {
+      display:inline-flex; align-items:center; gap:10px; padding:10px 14px; border-radius:999px;
+      background:rgba(18,26,43,.85); border:1px solid var(--border); color:var(--muted); font-size:13px;
+      backdrop-filter: blur(6px);
+    }
+    .dot { width:10px; height:10px; border-radius:50%; background:#fbbf24; box-shadow:0 0 0 5px rgba(251,191,36,.10); position:relative; flex:0 0 auto; }
+    .dot.ok { background:var(--green); box-shadow:0 0 0 5px rgba(45,227,154,.10); }
+    .dot.err { background:var(--red); box-shadow:0 0 0 5px rgba(255,111,134,.10); }
+    .dot.warn { background:var(--amber); box-shadow:0 0 0 5px rgba(255,191,105,.10); }
+    .dot.ok::after { content:""; position:absolute; inset:-5px; border-radius:50%; border:1px solid rgba(45,227,154,.35); animation:pulse 2s infinite; }
+    @keyframes pulse { 0%{transform:scale(.8); opacity:.9} 100%{transform:scale(2.1); opacity:0} }
+    .btn {
+      background:rgba(18,26,43,.9); border:1px solid var(--border); color:#c9d8f2; padding:10px 14px;
+      border-radius:12px; font-size:13px; cursor:pointer; font-weight:600; transition:all .18s ease;
+    }
+    .btn:hover { transform:translateY(-1px); border-color:#3a5487; color:#fff; }
+    .btn.on { background:rgba(45,227,154,.10); border-color:rgba(45,227,154,.45); color:#bff7df; }
+    .hero { display:grid; grid-template-columns: 1.4fr 1fr 1fr 1fr 1fr; gap:14px; margin:18px 0 14px; }
+    .card {
+      background:linear-gradient(180deg, rgba(26,36,58,.95), rgba(16,23,38,.96));
+      border:1px solid var(--border); border-radius:18px; padding:18px; min-width:0; box-shadow:var(--shadow);
+    }
+    .card.soft { background:linear-gradient(180deg, rgba(20,30,50,.92), rgba(13,20,35,.95)); }
+    .label { color:var(--muted); font-size:12px; margin-bottom:10px; letter-spacing:.2px; }
+    .value { font-size:28px; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.15; font-variant-numeric: tabular-nums; }
+    .value.small { font-size:20px; font-weight:700; }
+    .subval { margin-top:8px; color:var(--muted2); font-size:12px; line-height:1.5; min-height:16px; }
+    .long { color:var(--green); } .short { color:var(--red); } .warn { color:var(--amber); }
+    .live-chip { display:inline-flex; align-items:center; gap:6px; font-size:11px; color:#bff7df; background:rgba(45,227,154,.10); border:1px solid rgba(45,227,154,.25); padding:4px 8px; border-radius:999px; margin-right:8px; vertical-align:middle; }
+    .live-chip .mini { width:6px; height:6px; border-radius:50%; background:var(--green); box-shadow:0 0 0 4px rgba(45,227,154,.10); }
+    .panel-title { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; flex-wrap:wrap; }
+    .panel-title h2 { margin:0; font-size:17px; font-weight:700; }
+    .muted { color:var(--muted); font-size:13px; }
+    .chart-card { margin-top:14px; padding:18px; }
+    .chart-wrap { position:relative; width:100%; height:430px; border-radius:14px; overflow:hidden; background:linear-gradient(180deg,#0f1728,#0d1422); border:1px solid #1d2942; }
+    .chart-wrap.small { height:96px; }
+    canvas { width:100%; height:100%; display:block; }
+    .intervals { display:flex; gap:8px; flex-wrap:wrap; }
+    .ivbtn {
+      background:#111a2d; border:1px solid #243252; color:#9fb2d8; padding:8px 12px; border-radius:10px;
+      font-size:12px; cursor:pointer; font-weight:700; min-width:46px; transition:all .15s ease;
+    }
+    .ivbtn:hover { color:#fff; border-color:#3a5487; }
+    .ivbtn.active { background:linear-gradient(180deg, rgba(109,198,255,.22), rgba(109,198,255,.10)); border-color:#4b8dc5; color:#e8f6ff; box-shadow:inset 0 0 0 1px rgba(109,198,255,.2); }
+    .chart-legend { display:flex; gap:16px; flex-wrap:wrap; margin-top:14px; font-size:12px; color:var(--muted); align-items:center; }
+    .leg { display:flex; align-items:center; gap:7px; }
+    .sw { width:14px; height:3px; border-radius:2px; }
+    .layout { display:grid; grid-template-columns: 1.7fr 1fr; gap:14px; margin-top:14px; }
+    table { width:100%; border-collapse:collapse; font-size:14px; }
+    th, td { padding:12px 10px; border-bottom:1px solid #1f2b45; text-align:right; vertical-align:middle; white-space:nowrap; }
+    th { color:#8fa4c9; font-weight:700; font-size:12px; background:rgba(255,255,255,.01); position:sticky; top:0; backdrop-filter: blur(4px); }
+    tr:hover td { background:rgba(255,255,255,.015); }
+    tr:last-child td { border-bottom:none; }
+    .badge { display:inline-flex; align-items:center; justify-content:center; padding:5px 10px; border-radius:999px; font-weight:800; font-size:11px; letter-spacing:.3px; min-width:58px; border:1px solid transparent; }
+    .badge.long { background:rgba(45,227,154,.12); color:var(--green); border-color:rgba(45,227,154,.22); }
+    .badge.short { background:rgba(255,111,134,.12); color:var(--red); border-color:rgba(255,111,134,.22); }
+    .badge.open { background:rgba(142,162,199,.10); color:#c4d3ee; border-color:rgba(142,162,199,.18); }
+    .pnl-pos { color:var(--green); font-weight:700; } .pnl-neg { color:var(--red); font-weight:700; }
+    .empty { color:var(--muted); padding:28px 10px; text-align:center; border:1px dashed #2a3a5d; border-radius:14px; background:rgba(255,255,255,.01); }
+    .stats-grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:14px; margin-top:14px; }
+    .stat-card .value { font-size:26px; }
+    .kpi-good { color:var(--green); } .kpi-bad { color:var(--red); }
+    .status-table td { white-space:normal; }
+    .status-table th { width:42%; }
+    .footnote { margin-top:14px; color:#7f93b8; font-size:12px; line-height:1.8; }
+    .signal-list-wrap { max-height:430px; overflow:auto; border-radius:12px; }
+    .freshness { font-variant-numeric: tabular-nums; }
+    .err-banner { display:none; margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(255,191,105,.08); border:1px solid rgba(255,191,105,.25); color:#ffd9a3; font-size:12px; }
+    .err-banner.show { display:block; }
+    @media (max-width: 1200px) { .hero { grid-template-columns:repeat(3,minmax(0,1fr)); } .layout{grid-template-columns:1fr;} }
+    @media (max-width: 760px) { .hero { grid-template-columns:repeat(2,minmax(0,1fr)); } .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr)); } h1{font-size:24px;} .value{font-size:24px;} .chart-wrap{height:320px;} .topbar{gap:14px;} }
+    @media (max-width: 480px) { .hero { grid-template-columns:1fr; } .stats-grid{grid-template-columns:1fr;} .wrap{padding:18px 12px 30px;} .chart-wrap{height:280px;} }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <div class="logo">EMA</div>
+        <div>
+          <h1>EMA Signal Monitor</h1>
+          <div class="sub">
+            <span class="live-chip"><span class="mini"></span>LIVE</span>
+            אסטרטגיה: <strong>LONG</strong> כשהנר נסגר מעל EMA <span id="fastLen">10</span> ו-EMA <span id="slowLen">20</span>, <strong>SHORT</strong> כשהוא נסגר מתחת לשתיהן. יציאה בסיגנל ההפוך.
+          </div>
+        </div>
+      </div>
+      <div class="head-right">
+        <button class="btn" id="soundBtn">צליל: כבוי</button>
+        <button class="btn" id="refreshBtn">רענון</button>
+        <div class="pill"><span id="statusDot" class="dot"></span><span id="statusText">מתחבר...</span></div>
+      </div>
+    </div>
+    <div id="errBanner" class="err-banner"></div>
+
+    <div class="hero">
+      <div class="card">
+        <div class="label">סימול</div>
+        <div class="value" id="symbol">-</div>
+        <div class="subval">Binance Spot · ניטור רציף</div>
+      </div>
+      <div class="card">
+        <div class="label">מחיר חי</div>
+        <div class="value" id="livePrice">-</div>
+        <div class="subval" id="livePriceTime">ממתין לעדכון...</div>
+      </div>
+      <div class="card">
+        <div class="label">סגירת נר אחרון (<span id="intervalLabel">15m</span>)</div>
+        <div class="value small" id="price">-</div>
+        <div class="subval" id="lastCandle">-</div>
+      </div>
+      <div class="card">
+        <div class="label">מגמה נוכחית</div>
+        <div class="value" id="trend">-</div>
+        <div class="subval" id="emaValues">EMA - / -</div>
+      </div>
+      <div class="card">
+        <div class="label">סיגנל אחרון</div>
+        <div class="value small" id="lastSignal">אין עדיין</div>
+        <div class="subval" id="lastSignalTime">-</div>
+      </div>
+    </div>
+
+    <div class="card chart-card">
+      <div class="panel-title">
+        <div>
+          <h2>גרף נרות יפנים + EMA</h2>
+          <div class="muted" id="chartSubtitle">כל טיימפריים מחושב ומנוטר בנפרד</div>
+        </div>
+        <div class="intervals" id="intervals"></div>
+      </div>
+      <div class="chart-wrap"><canvas id="chart"></canvas></div>
+      <div class="chart-legend">
+        <span class="leg"><span class="sw" style="background:#2de39a"></span>נר עולה</span>
+        <span class="leg"><span class="sw" style="background:#ff6f86"></span>נר יורד</span>
+        <span class="leg"><span class="sw" style="background:#57c3ff"></span>EMA מהיר</span>
+        <span class="leg"><span class="sw" style="background:#ffbf69"></span>EMA איטי</span>
+        <span class="leg"><span class="sw" style="background:#e8eefc"></span>מחיר חי</span>
+        <span class="leg muted" id="chartInfo">טוען...</span>
+      </div>
+    </div>
+
+    <div class="stats-grid">
+      <div class="card stat-card">
+        <div class="label">אחוז הצלחה</div>
+        <div class="value" id="winRate">-</div>
+        <div class="subval" id="winRateNote">לפי עסקאות סגורות</div>
+      </div>
+      <div class="card stat-card">
+        <div class="label">ניצחונות / הפסדים / פתוחות</div>
+        <div class="value small" id="wl">-</div>
+        <div class="subval" id="totalSignals">0 סיגנלים</div>
+      </div>
+      <div class="card stat-card">
+        <div class="label">רווח מצטבר (אחוזים)</div>
+        <div class="value small" id="totalPnl">-</div>
+        <div class="subval" id="avgPnl">ממוצע: -</div>
+      </div>
+      <div class="card stat-card">
+        <div class="label">עקומת הון מצטבר</div>
+        <div class="chart-wrap small" style="margin-top:4px;"><canvas id="equityChart"></canvas></div>
+      </div>
+    </div>
+
+    <div class="layout">
+      <div class="card">
+        <div class="panel-title">
+          <h2>היסטוריית עסקאות (<span id="historyInterval">15m</span>)</h2>
+          <div class="muted" id="signalCount">0 עסקאות</div>
+        </div>
+        <div class="signal-list-wrap" id="signalsWrap"><div class="empty">ממתין לסיגנל הבא...</div></div>
+      </div>
+      <div class="card soft">
+        <div class="panel-title">
+          <h2>סטטוס מערכת</h2>
+          <div class="muted freshness" id="freshness">-</div>
+        </div>
+        <table class="status-table">
+          <tr><th>סטטוס</th><td id="statusDetail">-</td></tr>
+          <tr><th>זמן נר אחרון</th><td id="lastCandle2">-</td></tr>
+          <tr><th>עדכון אחרון</th><td id="lastUpdate">-</td></tr>
+          <tr><th>שגיאה אחרונה</th><td id="lastError">אין</td></tr>
+          <tr><th>אסטרטגיה</th><td>סגירה מעל/מתחת לשתי ה-EMA, כניסה בשינוי מצב, יציאה בסיגנל ההפוך</td></tr>
+        </table>
+        <div class="footnote">כל טיימפריים מנוטר בנפרד ושומר היסטוריה נפרדת. בעת תקלה זמנית ברשת הממשק נשאר פעיל ומנסה להתחבר מחדש אוטומטית.</div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const els = {
+      statusDot: document.getElementById('statusDot'), statusText: document.getElementById('statusText'),
+      symbol: document.getElementById('symbol'), price: document.getElementById('price'),
+      livePrice: document.getElementById('livePrice'), livePriceTime: document.getElementById('livePriceTime'),
+      trend: document.getElementById('trend'), lastSignal: document.getElementById('lastSignal'),
+      lastSignalTime: document.getElementById('lastSignalTime'),
+      signalsWrap: document.getElementById('signalsWrap'), signalCount: document.getElementById('signalCount'),
+      lastUpdate: document.getElementById('lastUpdate'), lastCandle: document.getElementById('lastCandle'),
+      lastCandle2: document.getElementById('lastCandle2'),
+      lastError: document.getElementById('lastError'), fastLen: document.getElementById('fastLen'),
+      slowLen: document.getElementById('slowLen'), intervalLabel: document.getElementById('intervalLabel'),
+      historyInterval: document.getElementById('historyInterval'),
+      chart: document.getElementById('chart'), chartInfo: document.getElementById('chartInfo'),
+      chartSubtitle: document.getElementById('chartSubtitle'),
+      intervals: document.getElementById('intervals'), freshness: document.getElementById('freshness'),
+      winRate: document.getElementById('winRate'), winRateNote: document.getElementById('winRateNote'),
+      wl: document.getElementById('wl'), totalSignals: document.getElementById('totalSignals'),
+      totalPnl: document.getElementById('totalPnl'), avgPnl: document.getElementById('avgPnl'),
+      equityChart: document.getElementById('equityChart'),
+      soundBtn: document.getElementById('soundBtn'), refreshBtn: document.getElementById('refreshBtn'),
+      statusDetail: document.getElementById('statusDetail'), emaValues: document.getElementById('emaValues'),
+      errBanner: document.getElementById('errBanner'),
+    };
+
+    const INTERVALS = ['1m','5m','15m','30m','1h','4h','1d'];
+    let chartInterval = localStorage.getItem('chartInterval') || '15m';
+    if (!INTERVALS.includes(chartInterval)) chartInterval = '15m';
+    let chartCandles = [];
+    let lastState = null;
+    let livePrice = null;
+    let chartGeom = null;
+    let hoverIndex = null;
+    let soundOn = localStorage.getItem('soundOn') === '1';
+    let audioCtx = null;
+    let eventSource = null;
+    let reconnectTimer = null;
+    let lastGoodFetch = 0;
+
+    function initAudio() {
+      if (!audioCtx) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) audioCtx = new AC(); }
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    }
+    function playBeep(direction) {
+      if (!soundOn) return; initAudio(); if (!audioCtx) return;
+      const t0 = audioCtx.currentTime;
+      const freqs = direction === 'LONG' ? [660, 990] : [440, 280];
+      freqs.forEach((f, i) => {
+        const osc = audioCtx.createOscillator(); const gain = audioCtx.createGain();
+        osc.type = 'sine'; osc.frequency.value = f;
+        gain.gain.setValueAtTime(0.0001, t0 + i*0.16);
+        gain.gain.exponentialRampToValueAtTime(0.18, t0 + i*0.16 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + i*0.16 + 0.16);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(t0 + i*0.16); osc.stop(t0 + i*0.16 + 0.17);
+      });
+    }
+    function updateSoundBtn() { els.soundBtn.textContent = 'צליל: ' + (soundOn ? 'פעיל' : 'כבוי'); els.soundBtn.classList.toggle('on', soundOn); }
+    function fmtNum(v) {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return '-';
+      const n = Number(v); const d = Math.abs(n) >= 1000 ? 2 : Math.abs(n) >= 1 ? 4 : 6;
+      return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: d });
+    }
+    function fmtPct(v) { if (v === null || v === undefined || Number.isNaN(Number(v))) return '-'; const n = Number(v); return (n>0?'+':'') + n.toFixed(2) + '%'; }
+    function fmtTime(iso) { if (!iso) return '-'; try { return new Date(iso).toLocaleTimeString('he-IL'); } catch { return iso; } }
+    function fmtDateTime(iso) { if (!iso) return '-'; try { return new Date(iso).toLocaleString('he-IL', {hour:'2-digit',minute:'2-digit',second:'2-digit', day:'2-digit', month:'2-digit'}); } catch { return iso; } }
+    function timeLabel(ms, interval) {
+      const d = new Date(ms);
+      if (interval === '1d') return d.toLocaleDateString('he-IL', { day:'2-digit', month:'2-digit' });
+      if (interval === '4h' || interval === '1h') return d.toLocaleString('he-IL', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' });
+      return d.toLocaleTimeString('he-IL', { hour:'2-digit', minute:'2-digit' });
+    }
+
+    function showBanner(msg) { if (!msg) { els.errBanner.classList.remove('show'); els.errBanner.textContent=''; return; } els.errBanner.textContent = msg; els.errBanner.classList.add('show'); }
+
+    function buildIntervals() {
+      els.intervals.innerHTML = '';
+      INTERVALS.forEach(iv => {
+        const b = document.createElement('button');
+        b.textContent = iv;
+        b.className = 'ivbtn' + (iv === chartInterval ? ' active' : '');
+        b.addEventListener('click', () => {
+          if (chartInterval === iv) return;
+          chartInterval = iv;
+          localStorage.setItem('chartInterval', chartInterval);
+          els.intervalLabel.textContent = chartInterval;
+          els.historyInterval.textContent = chartInterval;
+          buildIntervals();
+          hoverIndex = null;
+          chartCandles = [];
+          drawChart();
+          loadInitial().catch(() => {});
+          fetchChart();
+          connectEvents();
+        });
+        els.intervals.appendChild(b);
+      });
+      els.intervalLabel.textContent = chartInterval;
+      els.historyInterval.textContent = chartInterval;
+    }
+
+    function setStatus(state, error) {
+      const dot = state === 'running' ? 'ok' : state === 'degraded' ? 'warn' : state === 'error' ? 'err' : '';
+      els.statusDot.className = 'dot ' + dot;
+      let text = 'מאתחל...';
+      if (state === 'running') text = 'מחובר ומנטר בזמן אמת';
+      else if (state === 'degraded') text = 'פעיל (רשת מתעכבת, מציג נתונים אחרונים)';
+      else if (state === 'error') text = 'מנסה להתחבר מחדש...';
+      els.statusText.textContent = text;
+      els.statusDetail.textContent = text + (error && state !== 'running' ? ' · ' + error : '');
+      els.statusDetail.className = state === 'error' ? 'short' : state === 'degraded' ? 'warn' : '';
+      if (state === 'degraded' || (state === 'error' && lastState && lastState.last_closed_candle_ms)) {
+        showBanner('חיבור הנתונים מתעכב זמנית. מוצגים הנתונים האחרונים שהתקבלו; המערכת תמשיך לנסות אוטומטית.');
+      } else if (state === 'running') {
+        showBanner('');
+      }
+    }
+
+    function renderSignals(signals) {
+      if (!signals || signals.length === 0) {
+        els.signalsWrap.innerHTML = '<div class="empty">אין עסקאות לטיימפריים הזה עדיין. המערכת תיצור עסקה בסיגנל הבא.</div>';
+        els.signalCount.textContent = '0 עסקאות';
+        return;
+      }
+      els.signalCount.textContent = signals.length + ' עסקאות';
+      const rows = signals.map(s => {
+        const o = s.outcome || 'OPEN';
+        const cls = o === 'WIN' ? 'long' : o === 'LOSS' ? 'short' : 'open';
+        const label = o === 'WIN' ? 'WIN' : o === 'LOSS' ? 'LOSS' : o === 'DRAW' ? 'DRAW' : 'OPEN';
+        const pnl = s.pnl_pct;
+        const pnlCls = pnl == null ? '' : pnl > 0 ? 'pnl-pos' : pnl < 0 ? 'pnl-neg' : '';
+        const dirCls = s.direction === 'LONG' ? 'long' : 'short';
+        return `<tr>
+          <td><span class="badge ${dirCls}">${s.direction}</span></td>
+          <td>${s.time || '-'}</td>
+          <td>${fmtNum(s.price)}</td>
+          <td>${s.exit_price == null ? '-' : fmtNum(s.exit_price)}</td>
+          <td class="${pnlCls}">${pnl == null ? '-' : fmtPct(pnl)}</td>
+          <td><span class="badge ${cls}">${label}</span></td>
+        </tr>`;
+      }).join('');
+      els.signalsWrap.innerHTML = `<table>
+        <thead><tr><th>כיוון</th><th>כניסה</th><th>מחיר כניסה</th><th>מחיר יציאה</th><th>תוצאה</th><th>סטטוס</th></tr></thead>
+        <tbody>${rows}</tbody></table>`;
+    }
+
+    function renderStats(stats) {
+      if (!stats) return;
+      const wr = stats.win_rate;
+      els.winRate.textContent = wr == null ? '-' : wr.toFixed(1) + '%';
+      els.winRate.className = 'value ' + (wr == null ? '' : wr >= 50 ? 'kpi-good' : 'kpi-bad');
+      els.winRateNote.textContent = `${stats.resolved || 0} עסקאות סגורות מתוך ${stats.total || 0}`;
+      els.wl.textContent = `${stats.wins || 0} / ${stats.losses || 0} / ${stats.open || 0}`;
+      els.totalSignals.textContent = `${stats.total || 0} סיגנלים בטיימפריים`;
+      els.totalPnl.textContent = fmtPct(stats.total_pnl || 0);
+      els.totalPnl.className = 'value small ' + ((stats.total_pnl || 0) >= 0 ? 'kpi-good' : 'kpi-bad');
+      els.avgPnl.textContent = 'ממוצע לעסקה: ' + (stats.avg_pnl == null ? '-' : fmtPct(stats.avg_pnl));
+      drawEquity(stats.equity || []);
+    }
+
+    function drawEquity(equity) {
+      const c = els.equityChart; const rect = c.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const W = Math.max(200, Math.floor(rect.width * dpr)); const H = Math.max(80, Math.floor(rect.height * dpr));
+      if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+      const ctx = c.getContext('2d'); ctx.clearRect(0,0,W,H);
+      ctx.fillStyle = '#0f1728'; ctx.fillRect(0,0,W,H);
+      if (!equity || equity.length < 2) {
+        ctx.fillStyle = '#7f93b8'; ctx.font = `${12*dpr}px sans-serif`; ctx.textAlign='center';
+        ctx.fillText('תוצג אחרי עסקאות סגורות', W/2, H/2+4*dpr); return;
+      }
+      const vals = equity.map(e => e.cum);
+      let mn = Math.min(0, ...vals), mx = Math.max(0, ...vals); if (mn === mx) { mn -= 1; mx += 1; }
+      const pad = 10*dpr, pw = W - pad*2, ph = H - pad*2;
+      const xFor = i => pad + (i/(equity.length-1))*pw;
+      const yFor = v => pad + (1-(v-mn)/(mx-mn))*ph;
+      if (mn < 0 && mx > 0) { const y0=yFor(0); ctx.strokeStyle='#2a3858'; ctx.setLineDash([4*dpr,4*dpr]); ctx.beginPath(); ctx.moveTo(pad,y0); ctx.lineTo(W-pad,y0); ctx.stroke(); ctx.setLineDash([]); }
+      const up = vals[vals.length-1] >= 0;
+      ctx.beginPath(); ctx.strokeStyle = up ? '#2de39a' : '#ff6f86'; ctx.lineWidth = 2*dpr; ctx.lineJoin='round';
+      equity.forEach((e,i)=>{ const x=xFor(i), y=yFor(e.cum); i?ctx.lineTo(x,y):ctx.moveTo(x,y); }); ctx.stroke();
+      const grad = ctx.createLinearGradient(0,pad,0,H-pad);
+      grad.addColorStop(0, up ? 'rgba(45,227,154,0.25)' : 'rgba(255,111,134,0.25)'); grad.addColorStop(1,'rgba(0,0,0,0)');
+      ctx.lineTo(W-pad,H-pad); ctx.lineTo(pad,H-pad); ctx.closePath(); ctx.fillStyle=grad; ctx.fill();
+    }
+    function render(state) {
+      if (!state) return;
+      lastState = state;
+      lastGoodFetch = Date.now();
+      els.symbol.textContent = state.symbol || '-';
+      els.fastLen.textContent = state.fast_ema_length ?? 10;
+      els.slowLen.textContent = state.slow_ema_length ?? 20;
+      els.price.textContent = state.price != null ? fmtNum(state.price) : '-';
+      const trend = state.trend || '-';
+      els.trend.textContent = trend === 'BULLISH' ? 'עולה' : trend === 'BEARISH' ? 'יורדת' : trend === 'NEUTRAL' ? 'נייטרלי' : '-';
+      els.trend.className = 'value ' + (trend === 'BULLISH' ? 'long' : trend === 'BEARISH' ? 'short' : '');
+      els.emaValues.textContent = `EMA ${fmtNum(state.fast_ema)} / ${fmtNum(state.slow_ema)}`;
+      if (state.last_signal) {
+        const s = state.last_signal;
+        els.lastSignal.textContent = `${s.direction} @ ${fmtNum(s.price)}`;
+        els.lastSignal.className = 'value small ' + (s.direction === 'LONG' ? 'long' : 'short');
+        els.lastSignalTime.textContent = s.time || '-';
+      } else {
+        els.lastSignal.textContent = 'אין עדיין';
+        els.lastSignal.className = 'value small';
+        els.lastSignalTime.textContent = '-';
+      }
+      els.lastCandle.textContent = state.last_closed_candle_time || '-';
+      els.lastCandle2.textContent = state.last_closed_candle_time || '-';
+      els.lastUpdate.textContent = fmtDateTime(state.last_update);
+      els.lastError.textContent = state.last_error || 'אין';
+      if (state.live_price != null) { livePrice = state.live_price; els.livePrice.textContent = fmtNum(livePrice); }
+      if (state.live_price_time) els.livePriceTime.textContent = 'עודכן: ' + fmtDateTime(state.live_price_time);
+      setStatus(state.status, state.last_error);
+      renderStats(state.stats || {});
+      renderSignals(state.signals || []);
+      drawChart();
+    }
+
+    function handlePriceEvent(p) {
+      if (!p) return;
+      if (p.live_price != null) {
+        livePrice = p.live_price;
+        els.livePrice.textContent = fmtNum(livePrice);
+        if (lastState && lastState.price != null) {
+          els.livePrice.className = 'value ' + (livePrice >= lastState.price ? 'long' : 'short');
+        }
+      }
+      if (p.live_price_time) els.livePriceTime.textContent = 'עודכן: ' + fmtDateTime(p.live_price_time);
+      if (lastState) { lastState.last_update = p.last_update || p.live_price_time || lastState.last_update; }
+      lastGoodFetch = Date.now();
+      drawChart();
+    }
+
+    async function fetchChart() {
+      try {
+        const res = await fetch('/api/candles?interval=' + encodeURIComponent(chartInterval), { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        chartCandles = data.candles || [];
+        if (chartCandles.length) lastGoodFetch = Date.now();
+        drawChart();
+      } catch (e) {
+        // keep old candles on screen; don't wipe UI
+        if (!chartCandles.length) els.chartInfo.textContent = 'שגיאת גרף זמנית: ' + e.message;
+      }
+    }
+
+    function drawChart() {
+      const c = els.chart; if (!c) return;
+      const rect = c.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const W = Math.max(200, Math.floor(rect.width * dpr));
+      const H = Math.max(120, Math.floor(rect.height * dpr));
+      if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = '#0f1728'; ctx.fillRect(0, 0, W, H);
+
+      const padL = 8 * dpr, padR = 66 * dpr, padT = 12 * dpr, padB = 24 * dpr;
+      const n = chartCandles.length;
+      if (!n) {
+        chartGeom = null;
+        ctx.fillStyle = '#7f93b8'; ctx.font = `${13 * dpr}px sans-serif`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText('טוען נרות...', W / 2, H / 2);
+        els.chartInfo.textContent = 'טוען...';
+        return;
+      }
+
+      let mn = Infinity, mx = -Infinity;
+      for (const cd of chartCandles) {
+        if (cd.low < mn) mn = cd.low;
+        if (cd.high > mx) mx = cd.high;
+        for (const k of ['fast_ema', 'slow_ema']) {
+          const v = cd[k];
+          if (v != null) { if (v < mn) mn = v; if (v > mx) mx = v; }
+        }
+      }
+      if (livePrice != null) { if (livePrice < mn) mn = livePrice; if (livePrice > mx) mx = livePrice; }
+      if (!isFinite(mn) || !isFinite(mx)) { mn = 0; mx = 1; }
+      if (mn === mx) { mn -= 1; mx += 1; }
+      const rangePad = (mx - mn) * 0.08 || mx * 0.01 || 1;
+      mn -= rangePad; mx += rangePad;
+
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const slot = plotW / n;
+      const xFor = i => padL + slot * (i + 0.5);
+      const yFor = v => padT + (1 - (v - mn) / (mx - mn)) * plotH;
+
+      ctx.font = `${10 * dpr}px sans-serif`; ctx.textBaseline = 'middle';
+      for (let g = 0; g <= 4; g++) {
+        const v = mn + (mx - mn) * (g / 4);
+        const y = yFor(v);
+        ctx.strokeStyle = 'rgba(34,49,79,.55)'; ctx.lineWidth = 1 * dpr;
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+        ctx.fillStyle = '#6f83aa'; ctx.textAlign = 'left';
+        ctx.fillText(fmtNum(v), W - padR + 6 * dpr, y);
+      }
+
+      const cw = Math.max(1 * dpr, Math.min(slot * 0.62, 14 * dpr));
+      for (let i = 0; i < n; i++) {
+        const cd = chartCandles[i];
+        const x = xFor(i);
+        const up = cd.close >= cd.open;
+        ctx.strokeStyle = up ? '#2de39a' : '#ff6f86'; ctx.lineWidth = 1 * dpr;
+        ctx.beginPath(); ctx.moveTo(x, yFor(cd.high)); ctx.lineTo(x, yFor(cd.low)); ctx.stroke();
+        const yO = yFor(cd.open), yC = yFor(cd.close);
+        const top = Math.min(yO, yC), bh = Math.max(1 * dpr, Math.abs(yC - yO));
+        ctx.fillStyle = up ? 'rgba(45,227,154,.85)' : 'rgba(255,111,134,.85)';
+        ctx.fillRect(x - cw / 2, top, cw, bh);
+      }
+
+      const drawLine = (key, color) => {
+        ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 1.6 * dpr; ctx.lineJoin = 'round';
+        let started = false;
+        for (let i = 0; i < n; i++) {
+          const v = chartCandles[i][key]; if (v == null) continue;
+          const x = xFor(i), y = yFor(v);
+          if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+        }
+        if (started) ctx.stroke();
+      };
+      drawLine('fast_ema', '#57c3ff');
+      drawLine('slow_ema', '#ffbf69');
+
+      if (livePrice != null) {
+        const y = yFor(livePrice);
+        ctx.strokeStyle = 'rgba(232,238,252,.7)'; ctx.lineWidth = 1 * dpr;
+        ctx.setLineDash([5 * dpr, 5 * dpr]);
+        ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#e8eefc'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.fillText(fmtNum(livePrice), W - padR + 6 * dpr, y);
+      }
+
+      ctx.fillStyle = '#6f83aa'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+      const ticks = Math.min(6, n);
+      for (let t = 0; t < ticks; t++) {
+        const i = ticks === 1 ? n - 1 : Math.round(t * (n - 1) / (ticks - 1));
+        ctx.fillText(timeLabel(chartCandles[i].time_ms, chartInterval), xFor(i), H - padB + 6 * dpr);
+      }
+
+      if (hoverIndex != null && hoverIndex >= 0 && hoverIndex < n) {
+        const x = xFor(hoverIndex);
+        ctx.strokeStyle = 'rgba(109,198,255,.4)'; ctx.lineWidth = 1 * dpr;
+        ctx.setLineDash([3 * dpr, 3 * dpr]);
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+        ctx.setLineDash([]);
+        const cd = chartCandles[hoverIndex];
+        els.chartInfo.textContent = `${timeLabel(cd.time_ms, chartInterval)} · O ${fmtNum(cd.open)} H ${fmtNum(cd.high)} L ${fmtNum(cd.low)} C ${fmtNum(cd.close)} · EMA ${fmtNum(cd.fast_ema)}/${fmtNum(cd.slow_ema)}`;
+      } else {
+        els.chartInfo.textContent = `${n} נרות · ${chartInterval}`;
+      }
+
+      chartGeom = { padL, padR, padT, padB, slot, n, W, H, dpr };
+    }
+
+    els.chart.addEventListener('mousemove', (e) => {
+      if (!chartGeom) return;
+      const rect = els.chart.getBoundingClientRect();
+      const x = (e.clientX - rect.left) * (chartGeom.W / rect.width);
+      const idx = Math.floor((x - chartGeom.padL) / chartGeom.slot);
+      if (x < chartGeom.padL || x > chartGeom.W - chartGeom.padR || idx < 0 || idx >= chartGeom.n) {
+        if (hoverIndex !== null) { hoverIndex = null; drawChart(); }
+        return;
+      }
+      if (idx !== hoverIndex) { hoverIndex = idx; drawChart(); }
+    });
+    els.chart.addEventListener('mouseleave', () => {
+      if (hoverIndex !== null) { hoverIndex = null; drawChart(); }
+    });
+
+    async function loadInitial() {
+      try {
+        const res = await fetch('/api/state?interval=' + encodeURIComponent(chartInterval), { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const state = await res.json();
+        render(state);
+      } catch (e) {
+        if (!lastState) setStatus('error', e.message);
+      }
+      await fetchChart();
+    }
+
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      reconnectTimer = setTimeout(() => { reconnectTimer = null; connectEvents(); }, 4000);
+    }
+
+    function connectEvents() {
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (eventSource) { try { eventSource.close(); } catch (_) {} eventSource = null; }
+      if (!('EventSource' in window)) { setStatus('degraded', 'SSE unsupported'); return; }
+      try {
+        eventSource = new EventSource('/api/events?interval=' + encodeURIComponent(chartInterval));
+      } catch (e) { setStatus('degraded', e.message); scheduleReconnect(); return; }
+      eventSource.addEventListener('state', (ev) => { try { render(JSON.parse(ev.data)); } catch (_) {} });
+      eventSource.addEventListener('price', (ev) => { try { handlePriceEvent(JSON.parse(ev.data)); } catch (_) {} });
+      eventSource.addEventListener('signal', (ev) => {
+        try { const s = JSON.parse(ev.data); playBeep(s.direction); loadInitial().catch(() => {}); } catch (_) {}
+      });
+      eventSource.addEventListener('info', (ev) => {
+        try { const d = JSON.parse(ev.data); if (d && d.message) showBanner(d.message); } catch (_) {}
+      });
+      eventSource.onopen = () => setStatus('running');
+      eventSource.onerror = () => {
+        setStatus('degraded');
+        if (eventSource && eventSource.readyState === EventSource.CLOSED) scheduleReconnect();
+      };
+    }
+
+    function updateFreshness() {
+      if (!lastGoodFetch) { els.freshness.textContent = '-'; return; }
+      const sec = Math.round((Date.now() - lastGoodFetch) / 1000);
+      els.freshness.textContent = sec <= 2 ? 'עדכני כעת' : `עודכן לפני ${sec}s`;
+    }
+
+    function init() {
+      buildIntervals();
+      updateSoundBtn();
+      els.soundBtn.addEventListener('click', () => {
+        soundOn = !soundOn;
+        localStorage.setItem('soundOn', soundOn ? '1' : '0');
+        updateSoundBtn();
+        if (soundOn) { initAudio(); playBeep('LONG'); }
+      });
+      els.refreshBtn.addEventListener('click', () => { lastGoodFetch = 0; loadInitial().catch(() => {}); });
+      window.addEventListener('resize', () => drawChart());
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) loadInitial().catch(() => {}); });
+      loadInitial().catch(() => {});
+      connectEvents();
+      setInterval(() => { if (!document.hidden) fetchChart(); }, 5000);
+      setInterval(() => { if (!document.hidden && Date.now() - lastGoodFetch > 8000) loadInitial().catch(() => {}); }, 5000);
+      setInterval(updateFreshness, 1000);
+    }
+
+    init();
+  </script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ema-signal-monitor
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python app.py"
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: SYMBOL
+        value: BTCUSDT
+      - key: BINANCE_BASE
+        value: https://data-api.binance.vision
+      - key: PYTHON_VERSION
+        value: 3.12.5
